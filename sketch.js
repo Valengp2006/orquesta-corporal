@@ -165,7 +165,15 @@ const TRACK_MAP = {
 };
 const GROUP_LABEL = { z0: 'Cuerdas agudas', z1: 'Maderas', z2: 'Chelos', base: 'Base' };
 
-const GHOST = 0.2;        // las secciones que no has señalado suenan muy suave, como al fondo
+// Mezcla por sección: la señalada pasa claramente al frente y las demás se retiran.
+const GHOST = 0.15;       // sección que aún no ha entrado: muy suave, como al fondo
+const ENTERED = 0.65;     // sección que ya entró, cuando no señalas ninguna
+const SOLO = 1.6;         // la sección señalada
+const SOLO_TRIM = [1, 1, 1.45];   // los chelos tienen muestras más suaves: se refuerzan al señalarlos
+const BACK = 0.2;         // las que ya entraron, mientras señalas otra
+const BACK_GHOST = 0.06;  // las que no han entrado, mientras señalas otra
+const BASE_DUCK = 0.5;    // piano y contrabajo bajan para dejar oír la sección señalada
+const ENTRY_BEAT = 16;    // las tres secciones entran en el compás 5; antes solo suenan piano y contrabajo
 const MASTER_MAX = 0.4;     // techo de volumen (la dinámica nunca pasa de aquí)
 const MASTER_MIN = 0.05;    // volumen más suave
 const TUTTI_LEVEL = 0.85;   // en el gran final las secciones no llegan al máximo, para no saturar
@@ -262,17 +270,24 @@ class Orchestra {
     if (this.tuttiOn) return;
     for (const i of [0, 1, 2]) {
       const g = 'z' + i;
-      if (z === i) { this.entered[g] = true; this.level[g] = 1; }
-      else this.level[g] = this.entered[g] ? 0.6 : GHOST;
-      this.groups[g].gain.rampTo(this.level[g], 0.35);
+      if (z === i) { this.entered[g] = true; this.level[g] = SOLO * SOLO_TRIM[i]; }
+      else if (z >= 0) this.level[g] = this.entered[g] ? BACK : BACK_GHOST;
+      else this.level[g] = this.entered[g] ? ENTERED : GHOST;
+      this._ramp(g, this.level[g], 0.2);
     }
+    this.level.base = z >= 0 && this.beat >= ENTRY_BEAT ? BASE_DUCK : 1;   // en la introducción solo suena la base
+    this._ramp('base', this.level.base, 0.2);
   }
+  _ramp(g, value, seconds) { if (this.groups[g]) this.groups[g].gain.rampTo(value, seconds); }
+  // qué tan presente se ve una sección (0..1), para el dibujo
+  presence(z) { return this.tuttiOn ? 1 : Math.min(1, this.level['z' + z] / SOLO); }
 
   // gran final: toda la orquesta a todo volumen
   tutti() {
     if (this.tuttiOn) return;
     this.tuttiOn = true;
     for (const i of [0, 1, 2]) { this.level['z' + i] = TUTTI_LEVEL; this.groups['z' + i].gain.rampTo(TUTTI_LEVEL, 2.0); }
+    this.level.base = 1; this._ramp('base', 1, 2.0);
   }
 
   // ---- ayudas para el tutorial ----
@@ -324,6 +339,7 @@ class Orchestra {
     Tone.Transport.bpm.value = SONG.bpm;
     this.entered = { z0: false, z1: false, z2: false }; this.tuttiOn = false;
     for (const i of [0, 1, 2]) { this.level['z' + i] = GHOST; this.groups['z' + i].gain.value = GHOST; }
+    this.level.base = 1; if (this.groups.base) this.groups.base.gain.value = 1;
     this._dyn = undefined; this.master.gain.value = MASTER_MAX * 0.8; this.started = false;
   }
 }
@@ -333,7 +349,15 @@ class Orchestra {
 // Flujo: inicio → carga → calibración → tutorial (4 gestos) → dirección → final
 // Mano derecha: golpe y tempo. Mano izquierda: entradas por zona. Hombros: dinámica. Brazos cruzados: corte.
 
-const W = 960, H = 720, VW = 640, VH = 480, S = W / VW;   // lienzo, video y escala
+const BASE_W = 960, BASE_H = 720, VW = 640, VH = 480, S = BASE_W / VW;   // escena de diseño, video y escala del video
+// El lienzo llena toda la ventana. La escena se dibuja en unidades de diseño: W x H es el espacio disponible
+// (nunca menor que 960 x 720), K lo lleva a píxeles de pantalla y OX, OY centran la cámara y el tutorial.
+let W = BASE_W, H = BASE_H, K = 1, OX = 0, OY = 0;
+const MAX_PIXELS = 2560 * 1440;                           // techo de resolución interna, para que no se pegue en el gran final
+let slowSince = 0, qualityCap = Infinity;
+let videoLayer = null;
+const sx = x => OX + x * S, sy = y => OY + y * S;         // coordenadas de la cámara → escena
+const mx = () => mouseX / K, my = () => mouseY / K;       // ratón en unidades de la escena
 let video, bodyPose, poses = [];
 let orch, state = 'inicio', loadMsg = '';
 let P = {};                                               // puntos suavizados
@@ -353,8 +377,7 @@ const COL = { gold: [240, 196, 108], z: [[240, 120, 130], [110, 190, 245], [130,
 function preload() { bodyPose = ml5.bodyPose('MoveNet', { flipped: true }); }
 
 function setup() {
-  createCanvas(W, H);
-  pixelDensity(1);   // menos carga gráfica en pantallas retina: evita que la imagen se pegue en el gran final
+  createCanvas(windowWidth, windowHeight);
   video = createCapture(VIDEO, { flipped: true });
   video.size(VW, VH); video.hide();
   bodyPose.detectStart(video, r => { poses = r; gotDetections = true; });
@@ -364,8 +387,36 @@ function setup() {
   orch = new Orchestra();
   orch.onEnd = () => { if (state === 'direccion') endPiece(false); };
   orch.onNote = spawnNote;
-  buildFans();
+  videoLayer = createGraphics(VW, VH); videoLayer.pixelDensity(1);
   textFont('Georgia');
+  layout();
+}
+
+// ---- tamaño y calidad
+function layout() {
+  K = Math.min(windowWidth / BASE_W, windowHeight / BASE_H);
+  W = windowWidth / K; H = windowHeight / K;
+  OX = (W - BASE_W) / 2; OY = (H - BASE_H) / 2;
+  pixelDensity(bestDensity());
+  resizeCanvas(windowWidth, windowHeight, true);
+  const side = curtainW() * CURTAIN_REACH + 8;             // las secciones se reparten entre los dos telones
+  sectionW = (W - 2 * side) / 3;
+  SEC_X = [0, 1, 2].map(i => side + sectionW * (i + 0.5)); BASE_Y = H - 150;
+  FS_BTN.x = W - 56;
+  buildArt();
+  buildFans();
+}
+// resolución nativa de la pantalla, limitada para cuidar el rendimiento
+function bestDensity() {
+  return Math.min(window.devicePixelRatio || 1, Math.sqrt(MAX_PIXELS / (windowWidth * windowHeight)), qualityCap);
+}
+function windowResized() { layout(); }
+// si el equipo no alcanza durante varios segundos, baja un poco la resolución
+function watchQuality() {
+  const t = millis(), playing = state === 'direccion' && orch.isPlaying;
+  if (!playing || fpsSmooth > 38 || pixelDensity() <= 1) { slowSince = 0; return; }
+  if (!slowSince) { slowSince = t; return; }
+  if (t - slowSince > 3000) { qualityCap = Math.max(1, pixelDensity() * 0.8); pixelDensity(bestDensity()); slowSince = 0; }
 }
 
 // ---------------------------------------------------------------- datos del cuerpo
@@ -404,7 +455,8 @@ function draw() {
   if (state === 'calibracion') stepCalibration();
   if (state === 'tutorial') stepTutorial();
   if (state === 'direccion') stepConducting();
-  drawScene();
+  watchQuality();
+  push(); scale(K); drawScene(); pop();
 }
 
 // ---- calibración
@@ -562,12 +614,13 @@ async function startAll() {
   catch (e) { console.error(e); state = 'inicio'; loadMsg = 'No se pudieron cargar los instrumentos: ' + e.message; }
 }
 
-const FS_BTN = { x: W - 56, y: 14, w: 42, h: 36 };
-const overFs = () => mouseX > FS_BTN.x && mouseX < FS_BTN.x + FS_BTN.w && mouseY > FS_BTN.y && mouseY < FS_BTN.y + FS_BTN.h;
+const FS_BTN = { x: BASE_W - 56, y: 14, w: 42, h: 36 };   // x se ajusta en layout()
+const overFs = () => mx() > FS_BTN.x && mx() < FS_BTN.x + FS_BTN.w && my() > FS_BTN.y && my() < FS_BTN.y + FS_BTN.h;
+const overSkip = () => mx() > W - 250 && my() > H - 50;
 function toggleFullscreen() { fullscreen(!fullscreen()); }
 function mousePressed() {
   if (overFs()) { toggleFullscreen(); return false; }
-  if (state === 'tutorial' && mouseX > W - 250 && mouseY > H - 50) { skipTutorial(); return false; }
+  if (state === 'tutorial' && overSkip()) { skipTutorial(); return false; }
   if (state === 'historia') { if (orch.ready && millis() - storyStart > 1500) goCalibration(); return false; }
   startAll();
 }
@@ -603,17 +656,192 @@ function keyPressed() {
 function keyReleased() { if (['1', '2', '3'].includes(key)) sim.zone = -1; }
 
 // ================================================================ VISUALES
-// Tres secciones de músicos (abanicos de puntos) y una base dorada (piano y contrabajo).
-const SEC_X = [W * 0.2, W * 0.5, W * 0.8], BASE_Y = H - 150;
+// El teatro y los músicos se ilustran una vez en capas (nítidas a la resolución de la pantalla)
+// y en cada cuadro solo se componen: más detalle sin perder fluidez.
+let SEC_X = [], BASE_Y = 0;                               // se calculan en layout()
 let fans = [], lvl = [GHOST, GHOST, GHOST], particles = [], rings = [], floorGlow = 0, secFlash = [0, 0, 0];
+let art = null, motes = [], sectionW = 0;
+// ancho del telón y hasta dónde llega su borde interior en la zona de los músicos (fracción del ancho)
+const curtainW = () => Math.min(150, W * 0.12), CURTAIN_REACH = 0.78;
+const TAU = Math.PI * 2;
+const rgba = (c, a) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`;
+const mixCol = (a, b, t) => [0, 1, 2].map(i => a[i] + (b[i] - a[i]) * t);
+
+function makeLayer(w, h, res, paint) {
+  const cv = document.createElement('canvas');
+  cv.width = Math.ceil(w * res); cv.height = Math.ceil(h * res);
+  const g = cv.getContext('2d'); g.scale(res, res); paint(g, w, h);
+  return cv;
+}
+function stamp(cv, x, y, w, h, alpha = 1) {
+  if (alpha <= 0.004) return;
+  const g = drawingContext, prev = g.globalAlpha;
+  g.globalAlpha = Math.min(1, alpha); g.drawImage(cv, x, y, w, h); g.globalAlpha = prev;
+}
+function linear(g, x0, y0, x1, y1, stops) {
+  const gr = g.createLinearGradient(x0, y0, x1, y1); stops.forEach(([o, c]) => gr.addColorStop(o, c)); return gr;
+}
+function glowDisc(g, x, y, rx, ry, c, a) {              // halo suave elíptico
+  g.save(); g.translate(x, y); g.scale(1, ry / rx);
+  const gr = g.createRadialGradient(0, 0, 0, 0, 0, rx);
+  gr.addColorStop(0, rgba(c, a)); gr.addColorStop(0.45, rgba(c, a * 0.45)); gr.addColorStop(1, rgba(c, 0));
+  g.fillStyle = gr; g.beginPath(); g.arc(0, 0, rx, 0, TAU); g.fill(); g.restore();
+}
+
+function buildArt() {
+  const res = Math.min(3, K * pixelDensity());
+  art = {
+    backdrop: makeLayer(W, H, res, paintBackdrop),
+    curtains: makeLayer(W, H, res, paintCurtains),
+    crowd: [0, 1].map(row => makeLayer(W + 80, 130, res, (g, w) => paintCrowd(g, w, row))),
+    beam: [...COL.z, [255, 225, 170]].map(c => makeLayer(400, 600, 1, g => paintBeam(g, c))),
+    glow: new Map(), note: new Map(),
+    dim: COL.z.map((c, z) => makeLayer(56, 64, res, g => paintPlayer(g, z, c, false))),
+    lit: COL.z.map((c, z) => makeLayer(56, 64, res, g => paintPlayer(g, z, c, true))),
+  };
+  motes = Array.from({ length: 46 }, () => ({ x: random(-1, 1), y: random(), s: random(1, 2.6), v: random(0.006, 0.02), ph: random(TWO_PI) }));
+}
+const glowSprite = c => {
+  const key = c.join();
+  if (!art.glow.has(key)) art.glow.set(key, makeLayer(64, 64, 1.5, g => glowDisc(g, 32, 32, 32, 32, c, 1)));
+  return art.glow.get(key);
+};
+const noteSprite = c => {
+  const key = c.join();
+  if (!art.note.has(key)) art.note.set(key, makeLayer(32, 32, 3, g => {
+    const light = mixCol(c, [255, 255, 255], 0.35);
+    g.fillStyle = g.strokeStyle = rgba(light, 1); g.lineWidth = 2.2; g.lineCap = 'round';
+    g.beginPath(); g.ellipse(12, 23, 5.6, 4.2, -0.4, 0, TAU); g.fill();
+    g.beginPath(); g.moveTo(17, 22); g.lineTo(17, 6); g.bezierCurveTo(19, 11, 27, 11, 23, 18); g.stroke();
+  }));
+  return art.note.get(key);
+};
+
+function paintBackdrop(g, w, h) {
+  g.fillStyle = linear(g, 0, 0, 0, h, [[0, '#06050d'], [0.42, '#15102b'], [0.62, '#1c1232'], [1, '#07060c']]);
+  g.fillRect(0, 0, w, h);
+  const fy = h * 0.6;
+  // telón de fondo: pliegues muy tenues que dan profundidad
+  for (let x = 0; x < w; x += 46) {
+    g.fillStyle = linear(g, x, 0, x + 46, 0, [[0, 'rgba(0,0,0,0.22)'], [0.5, 'rgba(120,96,190,0.07)'], [1, 'rgba(0,0,0,0.22)']]);
+    g.fillRect(x, 0, 46, fy);
+  }
+  // escenario de madera en perspectiva
+  g.fillStyle = linear(g, 0, fy, 0, h, [[0, '#1b0f19'], [0.35, '#33201a'], [0.75, '#23150f'], [1, '#0d0809']]);
+  g.fillRect(0, fy, w, h - fy);
+  const vpY = h * 0.3, k = (h - vpY) / (fy - vpY);
+  g.lineWidth = 1.2;
+  for (let i = -22; i <= 22; i++) {
+    const x0 = w / 2 + i * 34, x1 = w / 2 + i * 34 * k;
+    g.strokeStyle = 'rgba(0,0,0,0.38)'; g.beginPath(); g.moveTo(x0, fy); g.lineTo(x1, h); g.stroke();
+    g.strokeStyle = 'rgba(255,196,140,0.07)'; g.beginPath(); g.moveTo(x0 + 1.5, fy); g.lineTo(x1 + 1.5 * k, h); g.stroke();
+  }
+  for (let y = fy + 9, step = 9; y < h; y += step, step *= 1.32) {
+    g.fillStyle = 'rgba(0,0,0,0.22)'; g.fillRect(0, y, w, 1);
+  }
+  g.fillStyle = linear(g, 0, 0, w, 0, [[0, 'rgba(255,205,150,0)'], [0.5, 'rgba(255,205,150,0.45)'], [1, 'rgba(255,205,150,0)']]);
+  g.fillRect(0, fy - 1, w, 1.5);
+  glowDisc(g, w / 2, h * 0.82, w * 0.42, h * 0.2, [255, 190, 120], 0.13);
+  // viñeta
+  const v = g.createRadialGradient(w / 2, h * 0.55, h * 0.3, w / 2, h * 0.55, Math.hypot(w, h) * 0.62);
+  v.addColorStop(0, 'rgba(0,0,0,0)'); v.addColorStop(1, 'rgba(0,0,0,0.6)');
+  g.fillStyle = v; g.fillRect(0, 0, w, h);
+}
+
+function paintCurtains(g, w, h) {
+  const cw = curtainW(), tie = h * 0.64;
+  const edge = y => y < tie ? 1 - 0.4 * Math.pow(y / tie, 2.2) : 0.6 + 0.18 * Math.sin(Math.PI / 2 * (y - tie) / (h - tie));
+  for (const side of [0, 1]) {
+    g.save(); if (side) { g.translate(w, 0); g.scale(-1, 1); }
+    const strips = 96;
+    for (let i = strips - 1; i >= 0; i--) {
+      const u = i / strips, u2 = (i + 1.6) / strips;
+      const fold = Math.pow(0.5 + 0.5 * Math.sin(u * Math.PI * 12.5 + Math.sin(u * 8) * 1.4), 1.6);
+      const c = mixCol(mixCol([26, 2, 11], [152, 20, 42], fold), [20, 2, 10], u * 0.45);
+      g.fillStyle = rgba(c, u > 0.9 ? (1 - u) * 10 * 0.9 + 0.1 : 1);
+      g.beginPath(); g.moveTo(0, 0);
+      for (let y = 0; y <= h + 12; y += 12) g.lineTo(u2 * cw * edge(Math.min(y, h)), y);
+      g.lineTo(0, h + 12); g.closePath(); g.fill();
+    }
+    g.fillStyle = linear(g, 0, 0, 0, h, [[0, 'rgba(0,0,0,0.45)'], [0.2, 'rgba(0,0,0,0)'], [0.75, 'rgba(0,0,0,0.12)'], [1, 'rgba(0,0,0,0.65)']]);
+    g.globalCompositeOperation = 'source-atop'; g.fillRect(0, 0, cw * 1.1, h); g.globalCompositeOperation = 'source-over';
+    // cordón dorado que recoge el telón
+    g.lineCap = 'round';
+    for (const [lw, c] of [[7, '#7a5420'], [3.5, '#e2b765'], [1, '#fff0c4']]) {
+      g.strokeStyle = c; g.lineWidth = lw; g.beginPath(); g.moveTo(0, tie - 20); g.quadraticCurveTo(cw * 0.35, tie + 20, cw * 0.58, tie - 2); g.stroke();
+    }
+    g.fillStyle = '#d6a950'; g.beginPath(); g.arc(cw * 0.58, tie + 3, 6, 0, TAU); g.fill();
+    for (let j = -3; j <= 3; j++) { g.strokeStyle = '#c1943f'; g.lineWidth = 1.2; g.beginPath(); g.moveTo(cw * 0.58, tie + 7); g.lineTo(cw * 0.58 + j * 2.2, tie + 30); g.stroke(); }
+    g.restore();
+  }
+  // bambalina con festones y ribete dorado
+  const n = Math.max(4, Math.round(w / 210)), sw = w / n;
+  for (let i = 0; i < n; i++) {
+    const x = i * sw;
+    const swag = d => { g.beginPath(); g.moveTo(x, 0); g.lineTo(x + sw, 0); g.lineTo(x + sw, d * 0.42); g.quadraticCurveTo(x + sw / 2, d * 1.45, x, d * 0.42); g.closePath(); };
+    g.fillStyle = linear(g, x, 0, x + sw, 0, [[0, '#2b030f'], [0.5, '#7d1028'], [1, '#2b030f']]); swag(46); g.fill();
+    for (const d of [18, 30]) { g.strokeStyle = 'rgba(0,0,0,0.35)'; g.lineWidth = 5; g.beginPath(); g.moveTo(x + 8, d * 0.2); g.quadraticCurveTo(x + sw / 2, d * 1.45, x + sw - 8, d * 0.2); g.stroke(); }
+    g.strokeStyle = '#c99c48'; g.lineWidth = 2.2; g.beginPath(); g.moveTo(x, 46 * 0.42); g.quadraticCurveTo(x + sw / 2, 46 * 1.45, x + sw, 46 * 0.42); g.stroke();
+    g.fillStyle = '#e2b765'; g.beginPath(); g.arc(x, 21, 4.5, 0, TAU); g.fill();
+  }
+}
+
+function paintCrowd(g, w, row) {
+  const base = row ? 124 : 104;
+  for (let x = row * 27; x < w + 30; x += 52 + random(-4, 6)) {
+    const r = random(13, 17) * (row ? 1.12 : 0.96), px = x + random(-7, 7), py = base - 40 + random(-6, 6);
+    g.fillStyle = row ? '#030308' : '#0b0815';
+    g.beginPath(); g.moveTo(px - r * 2.3, 132); g.bezierCurveTo(px - r * 2.2, py + r * 0.9, px - r * 0.9, py + r * 0.8, px, py + r * 0.8);
+    g.bezierCurveTo(px + r * 0.9, py + r * 0.8, px + r * 2.2, py + r * 0.9, px + r * 2.3, 132); g.fill();
+    g.beginPath(); g.ellipse(px, py, r * 0.88, r, random(-0.15, 0.15), 0, TAU); g.fill();
+    g.strokeStyle = row ? 'rgba(190,150,255,0.2)' : 'rgba(255,196,140,0.17)'; g.lineWidth = 1.3; g.lineCap = 'round';
+    g.beginPath(); g.ellipse(px, py, r * 0.86, r * 0.97, 0, Math.PI * 1.15, Math.PI * 1.85); g.stroke();
+  }
+}
+
+function paintBeam(g, c) {                              // cono de luz de bordes suaves
+  g.fillStyle = linear(g, 0, 0, 0, 600, [[0, rgba(c, 0.11)], [0.7, rgba(c, 0.05)], [1, rgba(c, 0)]]);
+  for (let i = 0; i < 9; i++) {
+    const top = 6 + i * 3.5, bot = 70 + i * 15;
+    g.beginPath(); g.moveTo(200 - top, 0); g.lineTo(200 + top, 0); g.lineTo(200 + bot, 600); g.lineTo(200 - bot, 600); g.closePath(); g.fill();
+  }
+}
+
+// Un músico sentado con su instrumento: z = 0 cuerdas, 1 maderas, 2 chelos
+function paintPlayer(g, z, c, lit) {
+  const light = mixCol(c, [255, 255, 255], lit ? 0.5 : 0.1);
+  const body = lit ? mixCol(c, [18, 12, 30], 0.42) : mixCol(c, [12, 10, 22], 0.84);
+  if (lit) glowDisc(g, 28, 34, 27, 30, c, 0.3);
+  g.lineCap = 'round'; g.lineJoin = 'round';
+  g.fillStyle = rgba(body, 1); g.strokeStyle = rgba(c, lit ? 0.95 : 0.6); g.lineWidth = 1.3;
+  g.beginPath(); g.moveTo(16, 54); g.bezierCurveTo(16, 34, 20, 27, 28, 27); g.bezierCurveTo(36, 27, 40, 34, 40, 54); g.closePath(); g.fill(); g.stroke();
+  g.beginPath(); g.arc(28, 18, 7.4, 0, TAU); g.fill(); g.stroke();
+  g.strokeStyle = rgba(light, lit ? 1 : 0.7); g.fillStyle = rgba(lit ? mixCol(c, [255, 220, 160], 0.5) : body, 1); g.lineWidth = 1.4;
+  const oval = (x, y, rx, ry, a) => { g.beginPath(); g.ellipse(x, y, rx, ry, a, 0, TAU); g.fill(); g.stroke(); };
+  const line_ = (x0, y0, x1, y1) => { g.beginPath(); g.moveTo(x0, y0); g.lineTo(x1, y1); g.stroke(); };
+  if (z === 0) {                                          // violín al hombro y arco
+    oval(36, 31, 7.5, 4.6, 0.45); line_(42, 34, 51, 39); line_(24, 42, 46, 19);
+  } else if (z === 1) {                                   // flauta
+    g.lineWidth = 3; line_(24, 25, 48, 31); g.lineWidth = 1.2;
+    for (let i = 0; i < 4; i++) { g.beginPath(); g.arc(31 + i * 4.4, 26.8 + i * 1.1, 1, 0, TAU); g.stroke(); }
+    line_(22, 40, 32, 28);
+  } else {                                                // chelo
+    line_(31, 44, 24, 10); oval(33, 47, 8, 9.5, -0.2); oval(31, 38, 5.6, 5.6, 0); line_(17, 40, 47, 43);
+  }
+  // atril
+  g.strokeStyle = rgba(c, lit ? 0.75 : 0.35); g.fillStyle = 'rgba(8,6,16,0.9)'; g.lineWidth = 1.1;
+  g.beginPath(); g.moveTo(9, 49); g.lineTo(23, 46); g.lineTo(24, 54); g.lineTo(10, 57); g.closePath(); g.fill(); g.stroke(); line_(17, 56, 17, 63);
+}
 
 function buildFans() {
+  const size = Math.min(1, sectionW / 300);                // en pantallas angostas, músicos algo más pequeños
+  const spread = Math.min(1.15, (sectionW / 2 - 30 * size) / 126);
   fans = SEC_X.map(cx => {
     const dots = [];
-    [[58, 5], [92, 8], [126, 11]].forEach(([r, n]) => {
+    [[126, 8, 0.9], [92, 6, 1.0], [58, 4, 1.12]].forEach(([r, n, sc]) => {   // de atrás hacia delante
       for (let i = 0; i < n; i++) {
-        const a = map(i, 0, n - 1, PI * 1.1, PI * 1.9);
-        dots.push({ x: cx + cos(a) * r * 1.25, y: BASE_Y + 40 + sin(a) * r * 0.9, e: 0, ph: random(TWO_PI) });
+        const a = map(i, 0, n - 1, PI * 1.08, PI * 1.92);
+        dots.push({ x: cx + cos(a) * r * spread, y: BASE_Y + 46 + sin(a) * r * 0.98, e: 0, ph: random(TWO_PI), sc: sc * size });
       }
     });
     return dots;
@@ -630,21 +858,22 @@ function spawnNote(group, midi, vel) {
     particles.push({ x, y: H - 14, vx: random(-0.3, 0.3), vy: -random(0.6, 1.4), life: 1, size: 5 + vel * 5, c: COL.gold, g: 0.0 });
     return;
   }
-  const z = +group[1], dots = fans[z], d = dots[floor(random(dots.length))];
+  const z = +group[1], dots = fans[z], d = dots[floor(random(dots.length))], near = orch.presence(z);
   d.e = 1;
-  const c = COL.z[z];
-  particles.push({ x: d.x, y: d.y, vx: random(-0.5, 0.5), vy: -random(1.2, 3.2) * (0.6 + vel), life: 1, size: 6 + vel * 8, c, g: -0.01 });
+  // las secciones al frente lanzan notas más grandes; las del fondo, apenas destellos
+  particles.push({ x: d.x, y: d.y - 26, vx: random(-0.5, 0.5), vy: -random(1.2, 3.2) * (0.6 + vel), life: 0.55 + 0.45 * near,
+    size: (4 + vel * 7) * (0.5 + 0.9 * near), c: COL.z[z], g: -0.01, note: random() < 0.15 + 0.4 * near, ph: random(TWO_PI) });
 }
 
 function confetti() {
   const cols = [COL.gold, ...COL.z, [255, 255, 255]];
-  for (let i = 0; i < 70; i++) {
-    particles.push({ x: random(W), y: -10, vx: random(-1, 1), vy: random(1.5, 5), life: 1.6, size: random(4, 9), c: random(cols), g: 0.03, slow: true });
+  for (let i = 0; i < 110; i++) {
+    particles.push({ x: random(W), y: random(-80, -10), vx: random(-1, 1), vy: random(1.5, 5), life: 1.6, size: random(5, 10), c: random(cols), g: 0.03, slow: true, ph: random(TWO_PI), spin: random(-0.2, 0.2) });
   }
 }
 
 function addRing() {
-  const x = P.rw.ok ? P.rw.x * S : W * 0.7, y = P.rw.ok ? P.rw.y * S : H * 0.5;
+  const x = P.rw.ok ? sx(P.rw.x) : W * 0.7, y = P.rw.ok ? sy(P.rw.y) : H * 0.5;
   rings.push({ x, y, r: 20, a: 1 });
 }
 
@@ -656,8 +885,8 @@ function updateParticles() {
   for (const r of rings) { r.r += 9; r.a *= 0.92; }
   rings = rings.filter(r => r.a > 0.04);
   for (let i = 0; i < 3; i++) {
-    const target = (orch.level && orch.level['z' + i]) ?? GHOST;
-    lvl[i] = lerp(lvl[i], state === 'tutorial' ? (tut && tut.step === 1 ? 0.7 : 0.35) : target, 0.08);
+    const target = state === 'tutorial' ? (tut && tut.step === 1 ? (lastZone === i ? 1 : 0.4) : 0.35) : orch.level ? orch.presence(i) : GHOST;
+    lvl[i] = lerp(lvl[i], target, 0.14);
     secFlash[i] *= 0.9;
     for (const d of fans[i]) { d.e *= 0.9; }
   }
@@ -676,101 +905,159 @@ function updateStageAmts() {
 
 function drawBackground() {
   background(6, 6, 14);
-  const tutti = orch.tuttiOn, glow = (state === 'direccion' ? 0.14 + 0.2 * vol : 0.14) + beatFlash * 0.12 + (tutti ? 0.18 : 0);
-  const g = drawingContext.createRadialGradient(W / 2, H * 0.62, 20, W / 2, H * 0.62, H * 0.95);
-  const c = tutti ? '255,200,120' : '110,80,200';
-  g.addColorStop(0, `rgba(${c},${glow * (0.5 + 0.5 * theatreAmt)})`); g.addColorStop(1, 'rgba(8,9,18,0)');
-  drawingContext.fillStyle = g; noStroke(); rect(0, 0, W, H);
+  const g = drawingContext, tutti = orch.tuttiOn;
+  stamp(art.backdrop, 0, 0, W, H, 0.45 + 0.55 * theatreAmt);
+  const glow = (state === 'direccion' ? 0.1 + 0.22 * vol : 0.1) + beatFlash * 0.12 + (tutti ? 0.1 : 0);
+  glowDisc(g, W / 2, H * 0.6, H * 0.9, H * 0.62, tutti ? [255, 200, 120] : [118, 86, 214], glow * (0.5 + 0.5 * theatreAmt));
   drawStageBack(stageLight, theatreAmt);
-  if (videoAmt > 0.01) { push(); tint(255, 255 * videoAmt); image(video, 0, 0, W, H); pop(); }   // la cámara, sobre el escenario
+  if (videoAmt > 0.01) { drawCamera(videoAmt); }   // la cámara, sobre el escenario
   drawStageFront(stageLight, theatreAmt);
 }
 
+// La cámara va centrada y sin deformar; sus bordes se funden con el teatro.
+function drawCamera(amt) {
+  videoLayer.clear();
+  videoLayer.image(video, 0, 0, VW, VH);
+  const ctx = videoLayer.drawingContext;
+  ctx.save(); ctx.globalCompositeOperation = 'destination-in';
+  for (const [gap, x1, y1] of [[OX, VW, 0], [OY, 0, VH]]) {
+    if (gap < 1) continue;                                   // sin margen en ese eje: no hace falta fundir
+    const g = ctx.createLinearGradient(0, 0, x1, y1), f = Math.min(0.12, gap / (x1 || y1) / S);
+    g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(f, '#000'); g.addColorStop(1 - f, '#000'); g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, VW, VH);
+  }
+  ctx.restore();
+  push(); tint(255, 255 * amt); image(videoLayer, OX, OY, BASE_W, BASE_H); pop();
+}
+
 function drawStageBack(light, amt) {
-  const sp = drawingContext.createLinearGradient(0, 0, 0, H);
-  sp.addColorStop(0, `rgba(255,225,170,${(0.03 + 0.2 * light + beatFlash * 0.06) * amt})`); sp.addColorStop(0.8, 'rgba(255,225,170,0)');
-  drawingContext.fillStyle = sp; noStroke(); quad(W * 0.4, 0, W * 0.6, 0, W * 0.88, H, W * 0.12, H);
-  push(); noStroke(); fill(255, 225, 170, (25 + 70 * light) * amt); ellipse(W / 2, BASE_Y + 30, 220, 34);
-  fill(COL.gold[0], COL.gold[1], COL.gold[2], (90 + 120 * light) * amt); ellipse(W / 2, BASE_Y + 22, 120, 14); pop();
+  const g = drawingContext, t = millis() / 1000, bh = H * 1.02;
+  g.save(); g.globalCompositeOperation = 'lighter';
+  stamp(art.beam[3], W / 2 - bh * 0.4, -10, bh * 0.8, bh, (0.2 + 0.7 * light + beatFlash * 0.2) * amt);
+  // polvo flotando en el haz de luz
+  for (const m of motes) {
+    const y = (m.y + t * m.v) % 1, x = W / 2 + m.x * (30 + y * H * 0.24) + Math.sin(t * 0.6 + m.ph) * 8;
+    stamp(glowSprite([255, 225, 170]), x - m.s * 2, y * H * 0.85 - m.s * 2, m.s * 4, m.s * 4, (0.2 + 0.5 * light) * amt * Math.sin(Math.PI * y));
+  }
+  g.restore();
+  glowDisc(g, W / 2, BASE_Y + 30, 140, 24, [255, 225, 170], (0.18 + 0.35 * light) * amt);
+  push(); noStroke(); fill(COL.gold[0], COL.gold[1], COL.gold[2], (70 + 110 * light) * amt); ellipse(W / 2, BASE_Y + 30, 120, 13);
+  noFill(); stroke(255, 236, 190, (60 + 120 * light) * amt); strokeWeight(1.2); ellipse(W / 2, BASE_Y + 30, 138, 18); pop();
 }
 
 function drawStageFront(light, amt) {
   if (amt < 0.01) { return; }
-  drawCurtains(light, amt);
+  stamp(art.curtains, 0, 0, W, H, amt);
+  if (light > 0.3) {                                      // la luz del escenario se refleja en el telón
+    const g = drawingContext; g.save(); g.globalCompositeOperation = 'lighter';
+    for (const x of [0, W]) glowDisc(g, x, H * 0.55, 190, H * 0.5, [120, 24, 40], (light - 0.3) * 0.35 * amt);
+    g.restore();
+  }
   drawAudience(millis() / 1000, amt);
 }
 
 function drawOrchestra(showLabels = true) {
-  push(); blendMode(ADD); noStroke();
-  // base dorada: piano y contrabajo
-  const fg = 0.18 + floorGlow * 0.6;
-  for (let i = 0; i < 6; i++) { fill(COL.gold[0], COL.gold[1], COL.gold[2], 255 * fg * (1 - i / 6) * 0.5); rect(40, H - 20 - i * 3, W - 80, 3 + i * 2, 6); }
+  const g = drawingContext, t = millis() / 1000, tutti = orch.tuttiOn;
+  const pointing = (state === 'direccion' && !tutti) || (state === 'tutorial' && tut && tut.step === 1) ? lastZone : -1;
+  // luces: foco sobre la sección al frente y suelo iluminado según su volumen
+  g.save(); g.globalCompositeOperation = 'lighter';
+  const fg = 0.16 + floorGlow * 0.5;                       // base dorada: piano y contrabajo
+  glowDisc(g, W / 2, H - 14, W * 0.5, 62, COL.gold, fg * 0.7);
   for (let z = 0; z < 3; z++) {
-    const c = COL.z[z], base = lvl[z], tutti = orch.tuttiOn;
-    const activeNow = (state === 'direccion' || (state === 'tutorial' && tut && tut.step === 1)) && lastZone === z;
-    // halo de la sección
-    const halo = 0.05 + 0.18 * base + (activeNow ? 0.25 : 0) + secFlash[z] * 0.3;
-    const rg = drawingContext.createRadialGradient(SEC_X[z], BASE_Y, 10, SEC_X[z], BASE_Y, 200);
-    const col = tutti ? '255,230,170' : `${c[0]},${c[1]},${c[2]}`;
-    rg.addColorStop(0, `rgba(${col},${halo})`); rg.addColorStop(1, `rgba(${col},0)`);
-    drawingContext.fillStyle = rg; rect(SEC_X[z] - 210, BASE_Y - 210, 420, 420);
+    const c = tutti ? [255, 230, 170] : COL.z[z], p = lvl[z], front = pointing === z, bh = BASE_Y + 70;
+    const spot = tutti ? 0.28 : Math.max(0, p - 0.45) * 1.1 + (front ? 0.55 : 0) + secFlash[z] * 0.4;   // en el gran final, sin deslumbrar
+    stamp(art.beam[tutti ? 3 : z], SEC_X[z] - 230, -20, 460, bh, spot);
+    glowDisc(g, SEC_X[z], BASE_Y + 4, 190 + (front ? 40 : 0), 110, c, 0.04 + (tutti ? 0.14 : 0.3 * p * p) + (front ? 0.22 : 0) + secFlash[z] * 0.2);
+  }
+  g.restore();
+  // músicos (en el tutorial van más compactos para no tapar la explicación)
+  const compact = state === 'tutorial';
+  for (let z = 0; z < 3; z++) {
+    const p = lvl[z], front = pointing === z, grow = 1 + (front ? 0.12 : 0) * p;
     for (const d of fans[z]) {
-      const breathe = 0.5 + 0.5 * sin(millis() / 700 + d.ph);
-      const a = 35 + 150 * base + 70 * breathe * base + 255 * d.e;
-      fill(c[0], c[1], c[2], min(255, a));
-      circle(d.x, d.y, 6 + 4 * base + d.e * 12);
+      const move = Math.sin(t * 3.2 + d.ph), sc = d.sc * grow * (1 + d.e * 0.1) * (compact ? 0.8 : 1);
+      const dy = compact ? BASE_Y + 50 + (d.y - BASE_Y - 50) * 0.55 : d.y;
+      const w = 56 * sc, h = 64 * sc, x = d.x - w / 2 + move * 1.8 * p, y = dy - h * 0.82 - d.e * 5 * (0.3 + p) + move * p;
+      stamp(art.dim[z], x, y, w, h, 0.35 + 0.65 * p);
+      stamp(art.lit[z], x, y, w, h, Math.pow(p, 1.6) * 0.85 + d.e * (0.15 + 0.6 * p));
     }
   }
-  pop();
   if (!showLabels) return;
-  // etiquetas
-  textAlign(CENTER, TOP); textSize(15); noStroke();
+  // etiquetas con medidor de volumen: la sección señalada crece y se ilumina
+  textAlign(CENTER, CENTER); noStroke();
   for (let z = 0; z < 3; z++) {
-    const c = COL.z[z];
-    fill(c[0], c[1], c[2], 90 + 165 * lvl[z]); text(ZONE_NAMES[z], SEC_X[z], BASE_Y + 62);
-    fill(255, 25); rect(SEC_X[z] - 40, BASE_Y + 86, 80, 4, 2);
-    fill(c[0], c[1], c[2], 220); rect(SEC_X[z] - 40, BASE_Y + 86, 80 * lvl[z], 4, 2);
+    const c = COL.z[z], p = lvl[z], front = pointing === z;
+    const bw = front ? 190 : 150, bh = front ? 46 : 38, x = SEC_X[z] - bw / 2, y = BASE_Y + 56;
+    fill(10, 8, 20, 190); stroke(c[0], c[1], c[2], front ? 255 : 50 + 100 * p); strokeWeight(front ? 2.5 : 1); rect(x, y, bw, bh, 12); noStroke();
+    fill(c[0], c[1], c[2], front ? 255 : 100 + 140 * p); textSize(front ? 18 : 14); text(ZONE_NAMES[z], SEC_X[z], y + (front ? 17 : 14));
+    const bars = 14, gap = (bw - 28) / bars;
+    for (let i = 0; i < bars; i++) { fill(c[0], c[1], c[2], i < Math.round(p * bars) ? 240 : 40); rect(x + 14 + i * gap, y + bh - 13, gap - 2.5, front ? 7 : 5, 1.5); }
   }
-  fill(COL.gold[0], COL.gold[1], COL.gold[2], 120 + 135 * floorGlow); textSize(12); text('piano y contrabajo', W / 2, H - 38);
+  fill(COL.gold[0], COL.gold[1], COL.gold[2], 140 + 115 * floorGlow); textSize(12); text('piano y contrabajo', W / 2, H - 36);
 }
 
 function drawParticles() {
-  push(); blendMode(ADD); noStroke();
+  const g = drawingContext;
+  g.save(); g.globalCompositeOperation = 'lighter';
   for (const p of particles) {
-    const a = 255 * constrain(p.life, 0, 1);
-    fill(p.c[0], p.c[1], p.c[2], a * 0.25); circle(p.x, p.y, p.size * 2.6);
-    fill(p.c[0], p.c[1], p.c[2], a); circle(p.x, p.y, p.size);
+    if (p.slow) continue;
+    const a = constrain(p.life, 0, 1), r = p.size * 1.9;
+    stamp(glowSprite(p.c), p.x - r, p.y - r, r * 2, r * 2, a * (p.note ? 0.45 : 0.9));
+    if (p.note) { const n = p.size * 2.5; stamp(noteSprite(p.c), p.x - n / 2 + Math.sin(p.life * 9 + p.ph) * 3, p.y - n / 2, n, n, a); }
+    else stamp(glowSprite([255, 255, 255]), p.x - p.size * 0.5, p.y - p.size * 0.5, p.size, p.size, a);
   }
-  noFill();
-  for (const r of rings) { stroke(COL.gold[0], COL.gold[1], COL.gold[2], 255 * r.a); strokeWeight(3); circle(r.x, r.y, r.r * 2); }
+  g.restore();
+  push(); noStroke(); rectMode(CENTER);                   // confeti que gira al caer
+  for (const p of particles) {
+    if (!p.slow) continue;
+    const turn = millis() / 160 + p.ph;
+    g.save(); g.translate(p.x, p.y); g.rotate(p.ph + turn * p.spin * 3);
+    fill(p.c[0], p.c[1], p.c[2], 255 * constrain(p.life, 0, 1)); rect(0, 0, p.size, p.size * 0.55 * Math.max(0.15, Math.abs(Math.cos(turn))), 1);
+    g.restore();
+  }
+  pop();
+  push(); blendMode(ADD); noFill();
+  for (const r of rings) {
+    stroke(COL.gold[0], COL.gold[1], COL.gold[2], 90 * r.a); strokeWeight(10); circle(r.x, r.y, r.r * 2);
+    stroke(255, 236, 190, 255 * r.a); strokeWeight(2); circle(r.x, r.y, r.r * 2);
+  }
   pop();
 }
 
 function drawSkeleton() {
   if (!bodyOk()) return;
-  const link = (a, b) => { if (P[a].ok && P[b].ok) line(P[a].x * S, P[a].y * S, P[b].x * S, P[b].y * S); };
-  push(); noFill();
-  for (const [w, a] of [[10, 40], [3, 210]]) {
-    stroke(255, 255, 255, a); strokeWeight(w); strokeCap(ROUND);
-    link('ls', 'rs'); link('ls', 'le'); link('le', 'lw'); link('rs', 're'); link('re', 'rw');
-  }
-  // estela de la mano derecha (la batuta)
-  for (let i = 1; i < trail.length; i++) {
-    stroke(COL.gold[0], COL.gold[1], COL.gold[2], map(i, 0, trail.length, 0, 220));
-    strokeWeight(map(i, 0, trail.length, 1, 11));
-    line(trail[i - 1].x * S, trail[i - 1].y * S, trail[i].x * S, trail[i].y * S);
+  const link = (a, b) => { if (P[a].ok && P[b].ok) line(sx(P[a].x), sy(P[a].y), sx(P[b].x), sy(P[b].y)); };
+  const bones = () => { link('ls', 'rs'); link('ls', 'le'); link('le', 'lw'); link('rs', 're'); link('re', 'rw'); };
+  push(); noFill(); strokeCap(ROUND);
+  for (const [w, a] of [[16, 22], [8, 55], [2.5, 235]]) { stroke(235, 228, 255, a); strokeWeight(w); bones(); }
+  for (const k of ['ls', 'rs', 'le', 're']) if (P[k].ok) { noStroke(); fill(255, 245); circle(sx(P[k].x), sy(P[k].y), 8); noFill(); }
+  // estela de la mano derecha (la batuta), suavizada
+  blendMode(ADD);
+  const mid = (i, j) => [(sx(trail[i].x) + sx(trail[j].x)) / 2, (sy(trail[i].y) + sy(trail[j].y)) / 2];
+  for (let i = 1; i < trail.length - 1; i++) {
+    const a = mid(i - 1, i), b = mid(i, i + 1), u = i / trail.length, path = () => {
+      beginShape(); vertex(a[0], a[1]); quadraticVertex(sx(trail[i].x), sy(trail[i].y), b[0], b[1]); endShape();
+    };
+    stroke(COL.gold[0], COL.gold[1], COL.gold[2], 70 * u); strokeWeight(4 + 18 * u); path();
+    stroke(255, 232, 180, 230 * u); strokeWeight(1 + 5 * u); path();
   }
   pop();
-  noStroke();
-  if (P.rw.ok) { fill(COL.gold[0], COL.gold[1], COL.gold[2], 60); circle(P.rw.x * S, P.rw.y * S, 46 + beatFlash * 40); fill(...COL.gold); circle(P.rw.x * S, P.rw.y * S, 20 + beatFlash * 16); }
+  const g = drawingContext;
+  const hand = (k, c, size) => {
+    const x = sx(P[k].x), y = sy(P[k].y);
+    g.save(); g.globalCompositeOperation = 'lighter'; stamp(glowSprite(c), x - size, y - size, size * 2, size * 2, 0.75); g.restore();
+    push(); noStroke(); fill(c[0], c[1], c[2], 245); circle(x, y, size * 0.45); fill(255, 235); circle(x, y, size * 0.18); pop();
+  };
+  if (P.rw.ok) hand('rw', COL.gold, 40 + beatFlash * 36);
   if (P.lw.ok) {
-    const c = lastZone >= 0 ? COL.z[lastZone] : [255, 255, 255];
-    fill(c[0], c[1], c[2], 70); circle(P.lw.x * S, P.lw.y * S, 40);
-    fill(c[0], c[1], c[2], 240); circle(P.lw.x * S, P.lw.y * S, 18);
+    const c = lastZone >= 0 ? COL.z[lastZone] : [225, 225, 245];
     if (lastZone >= 0) {   // haz de luz hacia la sección señalada
-      push(); blendMode(ADD); stroke(c[0], c[1], c[2], 110); strokeWeight(3); drawingContext.setLineDash([8, 10]);
-      line(P.lw.x * S, P.lw.y * S, SEC_X[lastZone], BASE_Y - 20); pop();
+      const x0 = sx(P.lw.x), y0 = sy(P.lw.y), x1 = SEC_X[lastZone], y1 = BASE_Y - 30;
+      push(); blendMode(ADD); noFill();
+      stroke(c[0], c[1], c[2], 45); strokeWeight(14); line(x0, y0, x1, y1);
+      stroke(c[0], c[1], c[2], 220); strokeWeight(3.5); drawingContext.setLineDash([10, 12]); drawingContext.lineDashOffset = -millis() / 18; line(x0, y0, x1, y1); pop();
     }
+    hand('lw', c, 36);
   }
   beatFlash *= 0.86;
 }
@@ -791,9 +1078,17 @@ function drawScene() {
 }
 
 // ---------------------------------------------------------------- HUD de dirección
+function notice(msg, x, y, size, col) {                 // aviso con fondo, legible sobre cualquier luz
+  push(); noStroke(); textAlign(CENTER, CENTER); textSize(size);
+  const w = textWidth(msg) + 36; fill(10, 8, 20, 200); rect(x - w / 2, y - size, w, size * 2, size);
+  fill(...col); text(msg, x, y); pop();
+}
+
 function drawHUD() {
   const bpm = orch.bpm;
   textAlign(LEFT, TOP); noStroke();
+  fill(10, 8, 20, 185); stroke(240, 196, 108, 70); strokeWeight(1);
+  rect(14, 12, 290, 138, 16); rect(W - 80, 74, 70, 332, 16); noStroke();
   fill(...COL.gold); textSize(64); text(orch.isPlaying ? Math.round(bpm) : '—', 28, 20);
   fill(...COL.dim); textSize(15); text('BPM  ·  escrito: ' + SONG.bpm + '  ·  compás ' + (orch.started ? min(37, floor(orch.beat / 4) + 1) : 0) + ' / 37', 30, 92);
   fill(255, 25); rect(28, 118, 220, 4, 2);
@@ -813,14 +1108,15 @@ function drawHUD() {
     text('cada golpe marca el pulso · con la izquierda señala una sección para que suene fuerte', W / 2, 224);
   } else if (!orch.isPlaying) {
     fill(255, 200); textAlign(CENTER, CENTER); textSize(22); text('La orquesta espera tu golpe', W / 2, 200);
+  } else if (orch.beat < ENTRY_BEAT) {
+    notice('Introducción: las secciones entran en el compás 5', W / 2, 190, 20, [255, 236, 200]);
   }
   if (millis() - tuttiAt < 3200) {
     const k = constrain(1 - (millis() - tuttiAt) / 3200, 0, 1);
     fill(255, 225, 150, 255 * min(1, k * 2.2)); textAlign(CENTER, CENTER); textSize(60 + (1 - k) * 12); text('¡Gran final!', W / 2, 200);
   }
   if (!bodyOk() && millis() - lastBodySeen > 1000) {
-    fill(255, 140, 120); textAlign(CENTER, CENTER); textSize(22);
-    text('No te veo: colócate de frente, con hombros y manos en cuadro', W / 2, H / 2 - 60);
+    notice('No te veo: colócate de frente, con hombros y manos en cuadro', W / 2, H / 2 - 60, 22, [255, 160, 140]);
   }
   if (showDebug) drawDebug();
 }
@@ -876,14 +1172,15 @@ function figurePose(step, t) {
 
 function drawTutorial() {
   const t = millis(), st = TUT[tut.step], done = !!tut.doneAt;
+  push(); translate(OX, OY);                         // el tutorial se compone en 960 x 720, centrado
   // etapas
   textAlign(CENTER, CENTER); noStroke(); textSize(14);
   TUT.forEach((s, i) => {
-    const x = W / 2 - 3 * 78 + i * 156 + 78 - 78 / 1, w = 140, y = 28;
+    const y = 28;
     const cur = i === tut.step, past = i < tut.step;
-    fill(255, cur ? 40 : 14); rect(W / 2 - 300 + i * 150, y - 14, 140, 28, 14);
+    fill(255, cur ? 40 : 14); rect(BASE_W / 2 - 300 + i * 150, y - 14, 140, 28, 14);
     fill(past ? color(...COL.z[2]) : cur ? color(...COL.gold) : color(255, 90));
-    text((past ? '✓ ' : (i + 1) + ' · ') + s.title, W / 2 - 300 + i * 150 + 70, y);
+    text((past ? '✓ ' : (i + 1) + ' · ') + s.title, BASE_W / 2 - 300 + i * 150 + 70, y);
   });
   // tarjeta de la demostración
   const cx = 190, cy = 345;
@@ -918,15 +1215,15 @@ function drawTutorial() {
       fill(on ? 255 : 190); textAlign(CENTER, CENTER); textSize(16); text((on ? '✓ ' : '') + ZONE_NAMES[i], x + 80, gy + 28); textAlign(LEFT, TOP);
     }
   } else if (tut.step === 2) {
-    const mx = X, mw = 420;
-    fill(255, 25); rect(mx, gy + 18, mw, 14, 7);
-    fill(...COL.gold); rect(mx, gy + 18, mw * vol, 14, 7);
-    fill(255, 120); rect(mx + mw * 0.55 - 1, gy + 12, 2, 26); rect(mx + mw * 0.75 - 1, gy + 12, 2, 26);
+    const bx = X, mw = 420;
+    fill(255, 25); rect(bx, gy + 18, mw, 14, 7);
+    fill(...COL.gold); rect(bx, gy + 18, mw * vol, 14, 7);
+    fill(255, 120); rect(bx + mw * 0.55 - 1, gy + 12, 2, 26); rect(bx + mw * 0.75 - 1, gy + 12, 2, 26);
     textSize(15); textAlign(CENTER, TOP);
-    fill(tut.low ? color(...COL.z[2]) : color(255, 150)); text((tut.low ? '✓ ' : '') + 'suave (baja de la marca)', mx + mw * 0.27, gy + 46);
-    fill(tut.high ? color(...COL.z[2]) : color(255, 150)); text((tut.high ? '✓ ' : '') + 'fuerte (vuelve a subir)', mx + mw * 0.87, gy + 46);
+    fill(tut.low ? color(...COL.z[2]) : color(255, 150)); text((tut.low ? '✓ ' : '') + 'suave (baja de la marca)', bx + mw * 0.27, gy + 46);
+    fill(tut.high ? color(...COL.z[2]) : color(255, 150)); text((tut.high ? '✓ ' : '') + 'fuerte (vuelve a subir)', bx + mw * 0.87, gy + 46);
     fill(...COL.dim); textSize(13); textAlign(LEFT, TOP);
-    text('Tu postura ahora: ' + (postureDrop > 0 ? 'más abajo ' : 'de pie ') + Math.round(Math.max(0, postureDrop)) + ' px · volumen ' + Math.round(vol * 100) + ' %', mx, gy + 78);
+    text('Tu postura ahora: ' + (postureDrop > 0 ? 'más abajo ' : 'de pie ') + Math.round(Math.max(0, postureDrop)) + ' px · volumen ' + Math.round(vol * 100) + ' %', bx, gy + 78);
   } else {
     fill(255, 25); rect(X, gy + 18, 300, 14, 7); fill(...COL.gold); rect(X, gy + 18, 300 * tut.cutP, 14, 7);
   }
@@ -935,14 +1232,15 @@ function drawTutorial() {
     const k = constrain((millis() - tut.doneAt) / 300, 0, 1);
     fill(...COL.z[2], 255 * k); textAlign(CENTER, CENTER); textSize(46 + 10 * (1 - k)); text(tut.step === 3 ? '¡Listo! A dirigir' : '¡Muy bien!', 640, 520);
   } else if (!bodyOk()) {
-    fill(255, 150, 120); textAlign(CENTER, CENTER); textSize(18); text('No te veo: colócate de frente', 640, 520);
+    notice('No te veo: colócate de frente', 640, 508, 16, [255, 160, 140]);
   }
   if (!done && t - tut.enteredAt > 12000) {
     fill(255, 200, 140); textAlign(CENTER, CENTER); textSize(15);
     text('¿No avanza? Presiona N para pasar a este gesto como hecho', 640, 570);
   }
+  pop();
   // saltar
-  fill(255, mouseX > W - 250 && mouseY > H - 50 ? 230 : 110); textAlign(RIGHT, BOTTOM); textSize(14);
+  noStroke(); fill(255, overSkip() ? 230 : 110); textAlign(RIGHT, BOTTOM); textSize(14);
   text('Saltar tutorial (S) ›', W - 20, H - 14);
 }
 
@@ -1038,7 +1336,6 @@ const STORY = [
   { t0: 5.0, t1: 8.8, s: 'Cada músico aguarda una señal: un golpe, un gesto, una mirada.' },
   { t0: 9.2, t1: 1e9, s: 'Esta noche, el director eres tú.', gold: true },
 ];
-let audience = null;
 
 function drawStory() {
   const t = (millis() - storyStart) / 1000;
@@ -1070,34 +1367,9 @@ function drawStory() {
   }
 }
 
-function drawCurtains(light, amt = 1) {
-  noStroke();
-  for (const side of [-1, 1]) {
-    for (let i = 0; i < 14; i++) {
-      const x = side < 0 ? i * 11 : W - (i + 1) * 11, fold = 0.5 + 0.5 * Math.sin(i * 1.3);
-      const fade = 1 - i / 15;
-      fill(60 + 50 * fold + 30 * light, 8, 22, 255 * fade * 0.9 * amt);
-      rect(x, 0, 11, H);
-    }
-  }
-  const vg = drawingContext.createLinearGradient(0, 0, 0, 90);
-  vg.addColorStop(0, `rgba(70,10,26,${0.95 * amt})`); vg.addColorStop(1, 'rgba(70,10,26,0)');
-  drawingContext.fillStyle = vg; rect(0, 0, W, 90);
-}
-
 function drawAudience(t, amt = 1) {
-  if (!audience) {
-    audience = [];
-    for (let row = 0; row < 2; row++) {
-      for (let x = -20; x < W + 40; x += 50) {
-        audience.push({ x: x + row * 25 + random(-8, 8), y: H + 4 - row * 20 + random(-3, 3), r: random(22, 28), ph: random(TWO_PI) });
-      }
-    }
-  }
-  noStroke(); fill(3, 3, 9, 255 * amt);
-  for (const a of audience) {
-    const sway = Math.sin(t * 0.8 + a.ph) * 1.2;
-    ellipse(a.x + sway, a.y + 30, a.r * 3, a.r * 2.6);
-    circle(a.x + sway, a.y - a.r * 0.3, a.r * 1.5);
-  }
+  art.crowd.forEach((layer, row) => {
+    const sway = Math.sin(t * (0.55 + row * 0.2) + row * 2) * 4, lift = Math.sin(t * 0.9 + row) * 1.2;
+    stamp(layer, -40 + sway, H - 104 + row * 8 + lift, W + 80, 130, amt);
+  });
 } 
